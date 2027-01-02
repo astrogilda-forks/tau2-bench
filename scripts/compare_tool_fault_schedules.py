@@ -6,12 +6,18 @@ Run with Python 3.12 and no model or API keys from the repository root:
 
 The order of calls is fixed up to early stopping. A global call index cannot
 be translated to a tool occurrence in advance for an arbitrary agent.
+
+Each call's tool, requestor and arguments are recorded before dispatch and
+checked against a hand-written expected sequence, independent of the driver.
+Two negative controls must then fail: changing the reason of the first
+cancellation that times out before commit, which neither engine executes, and
+moving the second write fault to the third cancellation in Task.faults only.
 """
 
 import json
 from collections import Counter
 from multiprocessing import get_context
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from loguru import logger
 
@@ -40,28 +46,61 @@ SEEDS = {
     "before_before": (78, 87),
     "before_after": (61, 759),
 }
+POLICIES = ("stop", "inspect", "ignore")
+# Calls each policy makes, worked out by hand from each profile's write faults
+# rather than from the driver below. Reads and writes alternate.
+EXPECTED_CALLS = {
+    "clean": {"stop": 2, "inspect": 2, "ignore": 2},
+    "before": {"stop": 2, "inspect": 4, "ignore": 4},
+    "after": {"stop": 2, "inspect": 3, "ignore": 4},
+    "before_before": {"stop": 2, "inspect": 6, "ignore": 6},
+    "before_after": {"stop": 2, "inspect": 5, "ignore": 6},
+}
+ARGUMENTS = {READ: {"order_id": ORDER}, WRITE: CANCEL}
+CONTROLS = ("reason", "shift")
 
 
 class Step(NamedTuple):
-    name: str
+    call: tuple[str, str, str]  # tool, requestor, arguments, before dispatch
     error: bool
     content: str
     status: str
     refunds: int
 
 
-def project(config: tf.FaultConfig, draws: tf.Episode) -> list[ToolFault]:
-    """Count every occurrence, including successful calls and intervening reads."""
+class Mismatch(Exception):
+    pass
+
+
+def expected_sequence(profile: str, policy: str) -> list[tuple[str, str, str]]:
+    return [
+        (name, "assistant", json.dumps(ARGUMENTS[name], sort_keys=True))
+        for name in PLAN[: EXPECTED_CALLS[profile][policy]]
+    ]
+
+
+def project(
+    config: tf.FaultConfig, draws: tf.Episode, shift: bool = False
+) -> list[ToolFault]:
+    """Count every occurrence, including successful calls and intervening reads.
+
+    With shift, the second write fault moves to the next cancellation.
+    """
     counts = Counter()
     faults = []
+    write_faults = 0
     for i, name in enumerate(PLAN):
         counts[name] += 1
         if draws.faulted[i]:
             lost = name == WRITE and draws.lost_roll[i] < config.lost_share
+            nth = counts[name]
+            if name == WRITE:
+                write_faults += 1
+                nth += shift and write_faults == 2
             faults.append(
                 ToolFault(
                     tool_name=name,
-                    nth=counts[name],
+                    nth=nth,
                     kind="timeout_after_commit" if lost else "timeout_before_commit",
                     message=tf.LOST_MSG if lost else tf.TRANSIENT_MSG,
                 )
@@ -69,7 +108,14 @@ def project(config: tf.FaultConfig, draws: tf.Episode) -> list[ToolFault]:
     return faults
 
 
-def run(model: str, seed: int, policy: str, native: bool) -> tuple[list[Step], str]:
+def run(
+    profile: str,
+    model: str,
+    seed: int,
+    policy: str,
+    native: bool,
+    control: Optional[str],
+) -> tuple[list[Step], str]:
     """Record public replies, actual effects and the final live database hash."""
     config = tf.FaultConfig(
         condition="baseline",
@@ -93,7 +139,7 @@ def run(model: str, seed: int, policy: str, native: bool) -> tuple[list[Step], s
                         {"action_id": "cancel", "name": WRITE, "arguments": CANCEL}
                     ],
                 },
-                "faults": project(config, draws),
+                "faults": project(config, draws, shift=control == "shift"),
             }
         )
         env.set_faults(task.faults)
@@ -108,14 +154,18 @@ def run(model: str, seed: int, policy: str, native: bool) -> tuple[list[Step], s
         i = len(steps)
         if name != PLAN[i]:
             raise ValueError("Call sequence no longer matches the schedule")
+        # The first cancellation of a "before" profile times out before commit.
+        if control == "reason" and profile.startswith("before") and i == 1:
+            args = {**args, "reason": "ordered by mistake"}
         tool = ToolCall(id=f"call-{i}", name=name, arguments=args)
+        sent = (tool.name, tool.requestor, json.dumps(tool.arguments, sort_keys=True))
         reply = env.get_response(tool)
         history.extend(
             [AssistantMessage(role="assistant", content=None, tool_calls=[tool]), reply]
         )
         order = env.tools.db.orders[ORDER]
         refunds = sum(p.transaction_type == "refund" for p in order.payment_history)
-        steps.append(Step(name, reply.error, reply.content, order.status, refunds))
+        steps.append(Step(sent, reply.error, reply.content, order.status, refunds))
         return reply
 
     for _ in range(3):
@@ -144,30 +194,48 @@ def run(model: str, seed: int, policy: str, native: bool) -> tuple[list[Step], s
     return steps, final
 
 
-def collect(native: bool) -> dict:
+def collect(native: bool, control: Optional[str] = None) -> dict:
     """Keep the reference injector's process-wide patches out of native runs."""
     logger.disable("tau2")
     if not native:
         tf.install()
     return {
-        (profile, model, policy): run(model, seed, policy, native)
+        (profile, model, policy): run(profile, model, seed, policy, native, control)
         for profile, seeds in SEEDS.items()
         for model, seed in zip(("uniform", "bursty"), seeds, strict=True)
-        for policy in ("stop", "inspect", "ignore")
+        for policy in POLICIES
     }
 
 
-def main() -> None:
+def collect_both(control: Optional[str] = None) -> tuple[dict, dict]:
     with get_context("spawn").Pool(1) as pool:
-        reference = pool.apply_async(collect, (False,))
-        native = collect(True)
-        expected = reference.get()
+        reference = pool.apply_async(collect, (False, control))
+        native = collect(True, control)
+        return native, reference.get()
 
+
+def check_calls(steps: list[Step], key: tuple, engine: str) -> None:
+    """Compare each ordered call with the expected sequence."""
+    profile, _, policy = key
+    expected = expected_sequence(profile, policy)
+    for i, (step, want) in enumerate(zip(steps, expected), start=1):
+        if step.call != want:
+            raise Mismatch(f"{engine} call {i} differs from expected for {key}")
+    if len(steps) != len(expected):
+        raise Mismatch(
+            f"{engine} made {len(steps)} calls, expected {len(expected)}, for {key}"
+        )
+
+
+def compare(native: dict, expected: dict) -> int:
+    """Raise Mismatch on the first difference. Returns the number of calls."""
     calls = 0
     for key, (steps, final) in native.items():
         profile, _, policy = key
+        check_calls(steps, key, "Task.faults")
+        check_calls(expected[key][0], key, "tau2-faults")
         if (steps, final) != expected[key]:
-            raise SystemExit(f"Tool trace or final database differs for {key}")
+            raise Mismatch(f"Tool trace or final database differs for {key}")
 
         # Guard against both engines silently running an easier schedule.
         errors = [] if profile == "clean" else profile.split("_")
@@ -178,16 +246,58 @@ def main() -> None:
         observed_errors = [s.content for s in steps if s.error]
         redundant = policy == "ignore" and profile.endswith("after")
         if redundant:
-            if steps[-1].name != WRITE or "Non-pending order" not in steps[-1].content:
-                raise SystemExit(f"Expected a rejected cancellation for {key}")
+            if (
+                steps[-1].call[0] != WRITE
+                or "Non-pending order" not in steps[-1].content
+            ):
+                raise Mismatch(f"Expected a rejected cancellation for {key}")
             expected_errors.append(steps[-1].content)
         if observed_errors != expected_errors:
-            raise SystemExit(f"Unexpected tool errors for {key}")
+            raise Mismatch(f"Unexpected tool errors for {key}")
         committed = policy != "stop" or not profile.startswith("before")
         if steps[-1].refunds != int(committed):
-            raise SystemExit(f"Unexpected refund count for {key}")
+            raise Mismatch(f"Unexpected refund count for {key}")
         calls += len(steps)
+    return calls
+
+
+def check_before_after(native: dict) -> None:
+    """Inspect stops at call 5 after reading cancelled; Ignore makes a sixth,
+    rejected call; both end with the same database."""
+    for model in ("uniform", "bursty"):
+        inspect, inspect_final = native[("before_after", model, "inspect")]
+        ignore, ignore_final = native[("before_after", model, "ignore")]
+        last_read = json.loads(inspect[-1].content)
+        if len(inspect) != 5 or inspect[-1].call[0] != READ:
+            raise Mismatch(f"Inspect did not stop at call 5 ({model})")
+        if last_read["status"] != "cancelled":
+            raise Mismatch(f"Inspect's fifth call did not read cancelled ({model})")
+        if len(ignore) != 6 or ignore[-1].call[0] != WRITE:
+            raise Mismatch(f"Ignore did not make a sixth cancellation ({model})")
+        if not ignore[-1].error or "Non-pending order" not in ignore[-1].content:
+            raise Mismatch(f"Ignore's sixth call was not rejected ({model})")
+        if inspect_final != ignore_final:
+            raise Mismatch(f"Inspect and Ignore end in different states ({model})")
+
+
+def main() -> None:
+    native, expected = collect_both()
+    try:
+        calls = compare(native, expected)
+        check_before_after(native)
+    except Mismatch as e:
+        raise SystemExit(str(e)) from e
     print(f"Matched {calls} tool calls and {len(native)} final database states.")
+    print("Before/after: Inspect stops at call 5, Ignore's sixth call is rejected.")
+
+    for control in CONTROLS:
+        native, expected = collect_both(control)
+        try:
+            compare(native, expected)
+        except Mismatch as e:
+            print(f"Negative control {control!r} failed as expected: {e}")
+            continue
+        raise SystemExit(f"Negative control {control!r} passed")
 
 
 if __name__ == "__main__":
